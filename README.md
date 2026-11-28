@@ -12,7 +12,7 @@ A monthly backup of the public repositories of [github.com/R4-Laboratories](http
 - `github-metadata.tar.gz` holds the issues, pull requests, comments, review comments, releases, labels and milestones of every archived repository, as JSON from the GitHub API.
 - `manifest.json` lists every file with its kind, repository, content key, size and SHA-256, and lists every repository.
 
-A file is uploaded again only when its content changed. A bundle's key is the SHA-256 of the sorted `git ls-remote` output; a releases tar's key is the SHA-256 of its release and asset ids, names, sizes and update times. Files of repositories deleted from GitHub stay in the record and are marked `"repo_gone": true`. If nothing changed, the run discards its draft and publishes nothing. A record holds about 100 files at most, so the script stops before calling Zenodo if a run would need more than 95 (use `EXCLUDE`).
+A file is uploaded again only when its content changed. A bundle's key is the SHA-256 of the sorted `git ls-remote` output; a releases tar's key is the SHA-256 of its release and asset ids, names, sizes and update times. Files of repositories deleted from GitHub stay in the record and are marked `"repo_gone": true`. If nothing changed, the run deletes its unpublished draft and publishes nothing. A record holds about 100 files at most, so the script stops before calling Zenodo if a run would need more than 95 (use `EXCLUDE`).
 
 Settings (environment variables of `scripts/archive.sh`): `ORG`, `OWN_OWNERS`, `EXCLUDE`, `ONLY`, `INCLUDE_RELEASES`, `INCLUDE_METADATA`, `ZENODO_API`, `ZENODO_TITLE`, `ZENODO_ACCESS` (default `open`), `ZENODO_LICENSE` (default `mit`), `PUBLISH`, `ARCHIVE_DRY_RUN`, `PREVIOUS_MANIFEST`, `OUT`, `LIST_ONLY`.
 
@@ -53,7 +53,13 @@ ORG=R4-Laboratories ONLY="ooo" ARCHIVE_DRY_RUN=1 OUT=./out bash scripts/archive.
 LIST_ONLY=1 bash scripts/archive.sh          # which repositories would be archived
 ```
 
-Pass `PREVIOUS_MANIFEST=./out/manifest.json` to a second dry run to see which files would be kept. On macOS, `tar` is not GNU tar, so the tars are not byte-identical between runs and `github-metadata.tar.gz` always shows as changed. CI uses GNU tar.
+Pass `PREVIOUS_MANIFEST=./out/manifest.json` to a second dry run to see which files would be kept. On macOS, `tar` is not GNU tar, so the tars are not byte-identical, but change detection does not depend on them: the bundles are keyed by their refs and the metadata by its normalized JSON content.
+
+## Limits and caveats
+
+- A repository that later becomes private or is added to `EXCLUDE` keeps its last bundle in every new version, marked `repo_gone` in the manifest. Earlier versions are permanent anyway. Anyone who needs such data removed must contact Zenodo.
+- About 95 files is the limit of one record. `EXCLUDE` keeps the count down.
+- Test on the sandbox by running the workflow twice with no changes in between. The second run must leave no draft and no new version.
 
 ## Restore
 

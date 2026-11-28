@@ -9,7 +9,7 @@ EXCLUDE=${EXCLUDE:-}
 ONLY=${ONLY:-}
 INCLUDE_RELEASES=${INCLUDE_RELEASES:-true}
 INCLUDE_METADATA=${INCLUDE_METADATA:-true}
-ZENODO_API=${ZENODO_API:-https://sandbox.zenodo.org/api}
+TARGET=${TARGET:-sandbox}
 ZENODO_TITLE=${ZENODO_TITLE:-R4-Laboratories GitHub archive}
 ZENODO_ACCESS=${ZENODO_ACCESS:-open}
 ZENODO_LICENSE=${ZENODO_LICENSE:-mit}
@@ -25,11 +25,21 @@ for t in git git-lfs curl jq tar gzip gh; do command -v "$t" >/dev/null || die "
 if command -v sha256sum >/dev/null; then sha() { sha256sum | cut -d' ' -f1; }; else sha() { shasum -a 256 | cut -d' ' -f1; }; fi
 fsize() { wc -c <"$1" | tr -d ' '; }
 inlist() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+case "$TARGET" in
+  zenodo) ZENODO_API=https://zenodo.org/api; tokvar=ZENODO_TOKEN_PROD ;;
+  sandbox) ZENODO_API=https://sandbox.zenodo.org/api; tokvar=ZENODO_TOKEN_SANDBOX ;;
+  *) die "TARGET must be zenodo or sandbox (got: $TARGET)" ;;
+esac
+ZENODO_TOKEN=""
+if [ "$DRY" != 1 ] && [ "$LIST_ONLY" != 1 ]; then
+  ZENODO_TOKEN=${!tokvar:-}
+  [ -n "$ZENODO_TOKEN" ] || die "secret $tokvar is empty or not set (TARGET=$TARGET); stopping before any Zenodo call"
+fi
 
 # Git runs anonymously: no credential helper, no prompt, no tokens in its environment.
-gitanon() { env -u GH_TOKEN -u GITHUB_TOKEN -u ZENODO_TOKEN GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"; }
+gitanon() { env -u GH_TOKEN -u GITHUB_TOKEN -u ZENODO_TOKEN -u ZENODO_TOKEN_PROD -u ZENODO_TOKEN_SANDBOX GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"; }
 # GitHub API (public data; GH_TOKEN only raises the rate limit).
-ghapi() { env -u ZENODO_TOKEN gh api -H 'Accept: application/vnd.github+json' "$@"; }
+ghapi() { env -u ZENODO_TOKEN -u ZENODO_TOKEN_PROD -u ZENODO_TOKEN_SANDBOX gh api -H 'Accept: application/vnd.github+json' "$@"; }
 ghlist() { ghapi --paginate --slurp "$1" | jq 'add // []'; }
 
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
@@ -65,31 +75,51 @@ TODAY=$(date -u +%Y-%m-%d)
 TOOL_COMMIT=${GITHUB_SHA:-$(git -C "$(dirname "$0")/.." rev-parse HEAD 2>/dev/null || echo unknown)}
 
 # ---------- Zenodo helpers (never print the token or raw bodies) ----------
-zc() { # zc METHOD URL [curl args...] -> body on stdout
-  local m=$1 u=$2 code; shift 2
-  code=$(curl --fail-with-body -sS -o "$WORK/zbody" -w '%{http_code}' -X "$m" \
-    -H @<(printf 'Authorization: Bearer %s\n' "$ZENODO_TOKEN") "$@" "$u") || {
-    echo "Zenodo $m ${u%%\?*} failed (HTTP ${code:-?}): $(jq -r '.message // empty' "$WORK/zbody" 2>/dev/null | head -c 300)" >&2
-    return 1; }
+zc() { # zc METHOD URL [curl args...] -> body on stdout; the token goes only to zenodo hosts
+  local m=$1 u=$2 code h; shift 2
+  h=${u#*://}; h=${h%%/*}
+  case "$h" in
+    zenodo.org | *.zenodo.org)
+      code=$(curl --fail-with-body -sS -o "$WORK/zbody" -w '%{http_code}' -X "$m" \
+        -H @<(printf 'Authorization: Bearer %s\n' "$ZENODO_TOKEN") "$@" "$u") || {
+        echo "Zenodo $m ${u%%\?*} failed (HTTP ${code:-?}): $(jq -r '.message // empty' "$WORK/zbody" 2>/dev/null | head -c 300)" >&2
+        return 1; } ;;
+    *) die "refusing to send the Zenodo token to host $h" ;;
+  esac
   cat "$WORK/zbody"
 }
 zjson() { local m=$1 u=$2; shift 2; zc "$m" "$u" -H 'Content-Type: application/json' "$@"; }
+meta_json() { # meta_json DESCRIPTION
+  jq -n --arg t "$ZENODO_TITLE" --arg v "$TODAY" --arg a "$ZENODO_ACCESS" --arg l "$ZENODO_LICENSE" --arg d "$1" \
+    '{metadata:{upload_type:"software", title:$t, version:$v, publication_date:$v, description:$d, access_right:$a, license:$l,
+      creators:[{name:"Allard, Casey", affiliation:"R4 Laboratories"}]}}'
+}
+zsearch() { # zsearch STATUS -> highest deposition id whose title matches exactly (latest version per record)
+  local q; q=$(jq -rn --arg t "$ZENODO_TITLE" '"title:\"" + $t + "\"" | @uri')
+  zc GET "$ZENODO_API/deposit/depositions?q=$q&status=$1&sort=mostrecent&size=100" |
+    jq -r --arg t "$ZENODO_TITLE" '[.[] | select(.metadata.title == $t) | .id] | max // empty'
+}
 
 # ---------- previous version ----------
 PREV="$WORK/prev.json"; echo '{"files":[],"repos":[]}' >"$PREV"
-DRAFT=""; BUCKET=""; : >"$WORK/draft_files.tsv"
+DRAFT=""; BUCKET=""; prev_id=""; reuse_id=""; : >"$WORK/draft_files.tsv"
 if [ "$DRY" = 1 ]; then
   [ -n "${PREVIOUS_MANIFEST:-}" ] && cp "$PREVIOUS_MANIFEST" "$PREV"
   log "dry run: no Zenodo calls; previous manifest: ${PREVIOUS_MANIFEST:-none}"
 else
-  [ -n "${ZENODO_TOKEN:-}" ] || die "ZENODO_TOKEN is not set"
-  prev_id=$(zc GET "$ZENODO_API/deposit/depositions?status=published&sort=mostrecent&size=100&all_versions=true" |
-    jq -r --arg t "$ZENODO_TITLE" '[.[] | select(.metadata.title == $t) | .id] | max // empty')
+  prev_id=$(zsearch published)
   if [ -n "$prev_id" ]; then
     log "previous version: deposition $prev_id"
-    murl=$(zc GET "$ZENODO_API/deposit/depositions/$prev_id/files" | jq -r '.[] | select(.filename == "manifest.json") | .links.download' | head -1)
-    [ -n "$murl" ] && zc GET "$murl" >"$PREV"
-    jq -e '.files' "$PREV" >/dev/null || die "previous manifest.json is unreadable"
+    murl=$(zc GET "$ZENODO_API/deposit/depositions/$prev_id/files" | jq -r '.[] | select(.filename == "manifest.json") | .links.download // empty' | head -1)
+    ok=0
+    if [ -n "$murl" ] && zc GET "$murl" -L >"$WORK/prev.try" 2>/dev/null && jq -e '.files | type == "array"' "$WORK/prev.try" >/dev/null 2>&1; then ok=1; fi
+    if [ "$ok" = 0 ] && zc GET "$ZENODO_API/records/$prev_id/files/manifest.json/content" -L >"$WORK/prev.try" 2>/dev/null &&
+      jq -e '.files | type == "array"' "$WORK/prev.try" >/dev/null 2>&1; then ok=1; fi
+    [ "$ok" = 1 ] || die "previous record $prev_id exists but its manifest.json could not be read as valid JSON; refusing to continue with an empty manifest"
+    cp "$WORK/prev.try" "$PREV"
+  else
+    reuse_id=$(zsearch draft)
+    [ -z "$reuse_id" ] || log "no published record; reusing unpublished draft $reuse_id"
   fi
 fi
 prevkey() { jq -r --arg f "$1" '.files[] | select(.file == $f) | .key' "$PREV" | head -1; }
@@ -108,10 +138,10 @@ for i in "${!selected[@]}"; do
   else : >"$WORK/keys/$n.key"; fi
   mkdir -p "$WORK/api/$n"
   if [ "$INCLUDE_RELEASES" = true ] || [ "$INCLUDE_METADATA" = true ]; then
-    ghlist "repos/$ORG/$n/releases?per_page=100" >"$WORK/api/$n/releases.json"
+    ghlist "repos/$ORG/$n/releases?per_page=100" | jq -c '[.[] | select(.draft == false)]' >"$WORK/api/$n/releases.json"
   fi
   if [ "$INCLUDE_RELEASES" = true ] && [ "$(jq length "$WORK/api/$n/releases.json")" -gt 0 ]; then
-    jq -c '[.[] | {id, tag_name, assets: [.assets[] | {id, name, size, updated_at}] | sort_by(.id)}] | sort_by(.id)' \
+    jq -c '[.[] | select(.draft == false) | {id, tag_name, name, updated_at, assets: [.assets[] | {id, name, size, updated_at}] | sort_by(.id)}] | sort_by(.id)' \
       "$WORK/api/$n/releases.json" | sha >"$WORK/keys/$n.relkey"
     planned=$((planned + 1))
   fi
@@ -132,11 +162,15 @@ total=$((planned + carried + 1)); [ "$INCLUDE_METADATA" = true ] && total=$((tot
 log "planned files: $total (including $carried kept from repositories no longer listed)"
 
 # ---------- open the draft ----------
-if [ "$DRY" != 1 ]; then
-  if [ -n "${prev_id:-}" ]; then
+if [ "$DRY" != 1 ] && [ "$LIST_ONLY" != 1 ]; then
+  if [ -n "$prev_id" ]; then
     draft_url=$(zc POST "$ZENODO_API/deposit/depositions/$prev_id/actions/newversion" | jq -r '.links.latest_draft')
+  elif [ -n "$reuse_id" ]; then
+    draft_url="$ZENODO_API/deposit/depositions/$reuse_id"
   else
     draft_url=$(zjson POST "$ZENODO_API/deposit/depositions" -d '{}' | jq -r '.links.self')
+    # Title first, so a failed run's draft can be found again.
+    meta_json "<p>Archive in progress.</p>" | zjson PUT "$draft_url" --data @- >/dev/null
   fi
   zc GET "$draft_url" >"$WORK/draft.json"
   DRAFT=$(jq -r .id "$WORK/draft.json"); BUCKET=$(jq -r .links.bucket "$WORK/draft.json")
@@ -227,26 +261,32 @@ while read -r e; do
 done <"$WORK/prevfiles.jsonl"
 
 # ---------- GitHub metadata ----------
+# Volatile counters are stripped and embedded repositories reduced, so that the key moves only on real changes.
+NORM='walk(if type == "object" then (if (.repo | type) == "object" then .repo |= {full_name} else . end) | (if (.repository | type) == "object" then .repository |= {full_name} else . end) else . end)
+  | del(.. | .download_count?, .stargazers_count?, .watchers_count?, .watchers?, .forks_count?, .forks?, .open_issues_count?, .open_issues?, .pushed_at?, .size?)'
 if [ "$INCLUDE_METADATA" = true ]; then
   md="$WORK/meta/github-metadata"
   for n in "${selected[@]}"; do
-    mkdir -p "$md/$n"; cp "$WORK/api/$n/releases.json" "$md/$n/releases.json"
+    mkdir -p "$md/$n"; jq -S -c "$NORM" "$WORK/api/$n/releases.json" >"$md/$n/releases.json"
     for ep in "issues?state=all" "pulls?state=all" "issues/comments" "pulls/comments" "labels" "milestones?state=all"; do
       base=${ep%%\?*}; q=${ep#"$base"}; q=${q#\?}
-      ghlist "repos/$ORG/$n/$base?per_page=100${q:+&$q}" >"$md/$n/${base//\//-}.json"
+      ghlist "repos/$ORG/$n/$base?per_page=100${q:+&$q}" | jq -S -c "$NORM" >"$md/$n/${base//\//-}.json"
     done
   done
-  dtar "$WORK/meta.tar" "$WORK/meta" github-metadata
-  gzip -n -9 -c "$WORK/meta.tar" >"$OUT/github-metadata.tar.gz"
-  mk=$(sha <"$OUT/github-metadata.tar.gz")
-  if unchanged github-metadata.tar.gz "$mk"; then keep github-metadata.tar.gz metadata "" "$mk"; rm -f "$OUT/github-metadata.tar.gz"
-  else changed=1; upload "$OUT/github-metadata.tar.gz" metadata "" "$mk"; fi
+  mk=$(find "$md" -type f | LC_ALL=C sort | while read -r f; do cat "$f"; done | sha)
+  if unchanged github-metadata.tar.gz "$mk"; then keep github-metadata.tar.gz metadata "" "$mk"
+  else
+    changed=1
+    dtar "$WORK/meta.tar" "$WORK/meta" github-metadata
+    gzip -n -9 -c "$WORK/meta.tar" >"$OUT/github-metadata.tar.gz"
+    upload "$OUT/github-metadata.tar.gz" metadata "" "$mk"
+  fi
 fi
 
 if [ "$changed" = 0 ] && [ -n "$(jq -r '.files[0].file // empty' "$PREV")" ]; then
-  if [ "$DRY" = 1 ]; then echo "no changes: a real run would discard the draft"; exit 0; fi
-  zc POST "$ZENODO_API/deposit/depositions/$DRAFT/actions/discard" >/dev/null
-  echo "no changes since the previous version; draft discarded, nothing published"; exit 0
+  if [ "$DRY" = 1 ]; then echo "no changes: a real run would delete the draft"; exit 0; fi
+  zc DELETE "$ZENODO_API/deposit/depositions/$DRAFT" >/dev/null
+  echo "no changes since the previous version; unpublished draft deleted, nothing published"; exit 0
 fi
 
 # ---------- manifest (always uploaded last) ----------
@@ -263,9 +303,7 @@ zc PUT "$BUCKET/manifest.json" --retry 3 --upload-file "$OUT/manifest.json" >/de
 # ---------- metadata and publish ----------
 list=$(jq -r '"<li>" + .name + (if .empty then " (empty)" else "" end) + "</li>"' "$WORK/repos.jsonl" | tr -d '\n')
 desc="<p>Automated archive of the public repositories of <a href=\"https://github.com/$ORG\">github.com/$ORG</a>.</p><p>Each <code>.bundle</code> file restores with <code>git clone &lt;file&gt;</code>. Each repository's own license governs its contents; the license of this record covers only the archive packaging.</p><p>Archived repositories:</p><ul>$list</ul>"
-jq -n --arg t "$ZENODO_TITLE" --arg v "$TODAY" --arg a "$ZENODO_ACCESS" --arg l "$ZENODO_LICENSE" --arg d "$desc" \
-  '{metadata:{upload_type:"software", title:$t, version:$v, publication_date:$v, description:$d, access_right:$a, license:$l,
-    creators:[{name:"Allard, Casey", affiliation:"R4 Laboratories"}]}}' >"$WORK/meta.json"
+meta_json "$desc" >"$WORK/meta.json"
 zjson PUT "$ZENODO_API/deposit/depositions/$DRAFT" --data @"$WORK/meta.json" >/dev/null
 if [ "$PUBLISH" = true ]; then
   zc POST "$ZENODO_API/deposit/depositions/$DRAFT/actions/publish" | jq -r '"published: " + (.links.html // "") + " doi " + (.doi // "")'

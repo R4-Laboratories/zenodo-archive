@@ -39,8 +39,8 @@ jobs:
         env:
           TARGET: ${{ github.event_name == 'schedule' && 'zenodo' || inputs.target }}
           PUBLISH: ${{ github.event_name == 'schedule' && 'true' || inputs.publish }}
-          ZENODO_API: ${{ (github.event_name == 'schedule' || inputs.target == 'zenodo') && 'https://zenodo.org/api' || 'https://sandbox.zenodo.org/api' }}
-          ZENODO_TOKEN: ${{ (github.event_name == 'schedule' || inputs.target == 'zenodo') && secrets.ZENODO_TOKEN || secrets.ZENODO_SANDBOX_TOKEN }}
+          ZENODO_TOKEN_PROD: ${{ secrets.ZENODO_TOKEN }}
+          ZENODO_TOKEN_SANDBOX: ${{ secrets.ZENODO_SANDBOX_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           ORG: ${{ github.repository_owner }}
           OUT: ${{ runner.temp }}/out
