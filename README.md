@@ -60,6 +60,7 @@ Pass `PREVIOUS_MANIFEST=./out/manifest.json` to a second dry run to see which fi
 - A repository that later becomes private or is added to `EXCLUDE` keeps its last bundle in every new version, marked `repo_gone` in the manifest. Earlier versions are permanent anyway. Anyone who needs such data removed must contact Zenodo.
 - About 95 files is the limit of one record. `EXCLUDE` keeps the count down.
 - Test on the sandbox by running the workflow twice with no changes in between. The second run must leave no draft and no new version.
+- Test recovery on the sandbox once a version is published: start a run, cancel it after the first `upload` line in its log, then run it again. Zenodo keeps one new-version draft per record, so the second run must reuse the cancelled run's draft and finish. If it fails instead, delete the leftover draft at sandbox.zenodo.org under **Upload** before the next run.
 
 ## Restore
 

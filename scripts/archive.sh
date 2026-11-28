@@ -35,6 +35,9 @@ if [ "$DRY" != 1 ] && [ "$LIST_ONLY" != 1 ]; then
   ZENODO_TOKEN=${!tokvar:-}
   [ -n "$ZENODO_TOKEN" ] || die "secret $tokvar is empty or not set (TARGET=$TARGET); stopping before any Zenodo call"
 fi
+# Only the chosen token stays, and only in this shell: no child process inherits either secret.
+unset ZENODO_TOKEN_PROD ZENODO_TOKEN_SANDBOX
+export -n ZENODO_TOKEN
 
 # Git runs anonymously: no credential helper, no prompt, no tokens in its environment.
 gitanon() { env -u GH_TOKEN -u GITHUB_TOKEN -u ZENODO_TOKEN -u ZENODO_TOKEN_PROD -u ZENODO_TOKEN_SANDBOX GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"; }
@@ -141,7 +144,7 @@ for i in "${!selected[@]}"; do
     ghlist "repos/$ORG/$n/releases?per_page=100" | jq -c '[.[] | select(.draft == false)]' >"$WORK/api/$n/releases.json"
   fi
   if [ "$INCLUDE_RELEASES" = true ] && [ "$(jq length "$WORK/api/$n/releases.json")" -gt 0 ]; then
-    jq -c '[.[] | select(.draft == false) | {id, tag_name, name, updated_at, assets: [.assets[] | {id, name, size, updated_at}] | sort_by(.id)}] | sort_by(.id)' \
+    jq -c '[.[] | select(.draft == false) | {id, tag_name, name, body, updated_at, assets: [.assets[] | {id, name, size, updated_at}] | sort_by(.id)}] | sort_by(.id)' \
       "$WORK/api/$n/releases.json" | sha >"$WORK/keys/$n.relkey"
     planned=$((planned + 1))
   fi
@@ -169,8 +172,11 @@ if [ "$DRY" != 1 ] && [ "$LIST_ONLY" != 1 ]; then
     draft_url="$ZENODO_API/deposit/depositions/$reuse_id"
   else
     draft_url=$(zjson POST "$ZENODO_API/deposit/depositions" -d '{}' | jq -r '.links.self')
-    # Title first, so a failed run's draft can be found again.
-    meta_json "<p>Archive in progress.</p>" | zjson PUT "$draft_url" --data @- >/dev/null
+    # Title first, so a failed run's draft can be found again. An untitled draft could not be found, so it is deleted.
+    if ! meta_json "<p>Archive in progress.</p>" | zjson PUT "$draft_url" --data @- >/dev/null; then
+      zc DELETE "$draft_url" >/dev/null && die "could not set the new draft's title; the untitled draft was deleted"
+      die "could not set the new draft's title, nor delete it; delete draft ${draft_url##*/} by hand"
+    fi
   fi
   zc GET "$draft_url" >"$WORK/draft.json"
   DRAFT=$(jq -r .id "$WORK/draft.json"); BUCKET=$(jq -r .links.bucket "$WORK/draft.json")
@@ -261,19 +267,21 @@ while read -r e; do
 done <"$WORK/prevfiles.jsonl"
 
 # ---------- GitHub metadata ----------
-# Volatile counters are stripped and embedded repositories reduced, so that the key moves only on real changes.
+# The archive keeps the raw API JSON. The key reads normalized copies (volatile counters stripped, embedded
+# repositories reduced to their names), so that it moves only on real changes.
 NORM='walk(if type == "object" then (if (.repo | type) == "object" then .repo |= {full_name} else . end) | (if (.repository | type) == "object" then .repository |= {full_name} else . end) else . end)
   | del(.. | .download_count?, .stargazers_count?, .watchers_count?, .watchers?, .forks_count?, .forks?, .open_issues_count?, .open_issues?, .pushed_at?, .size?)'
 if [ "$INCLUDE_METADATA" = true ]; then
   md="$WORK/meta/github-metadata"
   for n in "${selected[@]}"; do
-    mkdir -p "$md/$n"; jq -S -c "$NORM" "$WORK/api/$n/releases.json" >"$md/$n/releases.json"
+    mkdir -p "$md/$n"; cp "$WORK/api/$n/releases.json" "$md/$n/releases.json"
     for ep in "issues?state=all" "pulls?state=all" "issues/comments" "pulls/comments" "labels" "milestones?state=all"; do
       base=${ep%%\?*}; q=${ep#"$base"}; q=${q#\?}
-      ghlist "repos/$ORG/$n/$base?per_page=100${q:+&$q}" | jq -S -c "$NORM" >"$md/$n/${base//\//-}.json"
+      ghlist "repos/$ORG/$n/$base?per_page=100${q:+&$q}" | jq -c . >"$md/$n/${base//\//-}.json"
     done
   done
-  mk=$(find "$md" -type f | LC_ALL=C sort | while read -r f; do cat "$f"; done | sha)
+  # Each file's path goes into the hash ahead of its normalized content.
+  mk=$(cd "$md" && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s\0' "$f"; jq -S -c "$NORM" "$f"; done | sha)
   if unchanged github-metadata.tar.gz "$mk"; then keep github-metadata.tar.gz metadata "" "$mk"
   else
     changed=1
