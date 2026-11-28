@@ -1,0 +1,49 @@
+name: zenodo-archive
+
+on:
+  schedule:
+    - cron: '17 4 1 * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Zenodo instance
+        type: choice
+        options: [sandbox, zenodo]
+        default: sandbox
+      publish:
+        description: Publish the new version (otherwise leave a draft)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zenodo-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    if: github.event_name != 'schedule' || vars.ZENODO_SCHEDULE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Install git-lfs if missing
+        run: command -v git-lfs || (sudo apt-get update && sudo apt-get install -y git-lfs)
+      - name: Archive to Zenodo
+        env:
+          TARGET: ${{ github.event_name == 'schedule' && 'zenodo' || inputs.target }}
+          PUBLISH: ${{ github.event_name == 'schedule' && 'true' || inputs.publish }}
+          ZENODO_API: ${{ (github.event_name == 'schedule' || inputs.target == 'zenodo') && 'https://zenodo.org/api' || 'https://sandbox.zenodo.org/api' }}
+          ZENODO_TOKEN: ${{ (github.event_name == 'schedule' || inputs.target == 'zenodo') && secrets.ZENODO_TOKEN || secrets.ZENODO_SANDBOX_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          ORG: ${{ github.repository_owner }}
+          OUT: ${{ runner.temp }}/out
+        run: |
+          echo "target=$TARGET publish=$PUBLISH"
+          bash scripts/archive.sh
